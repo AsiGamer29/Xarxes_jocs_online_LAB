@@ -44,17 +44,18 @@ public class BulletSpawner : MonoBehaviour
         }
 
         GameObject shooter = ServerSession.Linking.Find(shooterId);
-        if (shooter == null || !CanShoot(shooterId) || !IsStill(shooterId, shooter))
+        if (shooter == null || !CanShoot(shooterId) || !CanShootInPose(shooterId, shooter))
         {
-            Debug.Log("[SHOTS] shot of " + shooterId + " refused (cooldown, or it was not standing still)");
+            Debug.Log("[SHOTS] shot of " + shooterId + " refused (cooldown, crouching or dashing)");
             return;
         }
 
         m_nextShot[shooterId] = Time.time + Cooldown;
 
         // the shooter plays the animation on its own PC, the others see it from the bullet (ReplicatedBullet)
+        // PlayShoot is the standing animation, so it is only for a shooter that is standing still
         PlayerNetSync sync = shooter.GetComponent<PlayerNetSync>();
-        if (!sync.IsLocal) sync.PlayShoot();
+        if (!sync.IsLocal && IsStill(shooterId, shooter)) sync.PlayShoot();
 
         GameObject go = Instantiate(bulletPrefab, BulletSpawnPosition.Of(shooter, facingRight), Quaternion.identity);
         ReplicatedBullet bullet = go.GetComponent<ReplicatedBullet>();
@@ -77,7 +78,23 @@ public class BulletSpawner : MonoBehaviour
         return !m_nextShot.TryGetValue(shooterId, out next) || Time.time >= next - CooldownTolerance;
     }
 
-    // the shoot animation only exists standing still, so that is the only time a player can shoot
+    // a player can shoot standing, walking or in the air, but there is no animation crouching or dashing
+    public static bool CanShootInPose(PlayerController controller)
+    {
+        return !controller.IsCrouching && !controller.IsDashing;
+    }
+
+    // the host checks the last state it has of a remote shooter, the player's own PC checked it first
+    static bool CanShootInPose(int shooterId, GameObject shooter)
+    {
+        if (shooter.GetComponent<PlayerNetSync>().IsLocal) return CanShootInPose(shooter.GetComponent<PlayerController>());
+
+        PlayerStateDTO state;
+        if (!ServerSession.TryGetRemoteState(shooterId, out state)) return false;
+        return !state.crouching && !state.dashing;
+    }
+
+    // tells which shoot animation to use: the standing one only when this is true
     public static bool IsStill(PlayerController controller)
     {
         return IsStill(controller.IsMoving, controller.IsGrounded, controller.IsCrouching, controller.IsDashing);
@@ -88,7 +105,6 @@ public class BulletSpawner : MonoBehaviour
         return grounded && !moving && !crouching && !dashing;
     }
 
-    // the host checks the last state it has of a remote shooter, the player's own PC checked it first
     static bool IsStill(int shooterId, GameObject shooter)
     {
         if (shooter.GetComponent<PlayerNetSync>().IsLocal) return IsStill(shooter.GetComponent<PlayerController>());

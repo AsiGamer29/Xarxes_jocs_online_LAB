@@ -13,6 +13,9 @@ public class PlayerController : MonoBehaviour
     public float dashDuration = 0.18f;
     public float dashCooldown = 0.4f;
 
+    // Tiempo que se mantiene la animación de disparo tras cada disparo.
+    public float shootAnimDuration = 0.3f;
+
     public KeyCode crouchKey = KeyCode.LeftControl;
     public KeyCode dashKey = KeyCode.LeftShift;
 
@@ -35,6 +38,8 @@ public class PlayerController : MonoBehaviour
     private float slowUntil;
     private float slowFactor = 1f;
 
+    private float shootUntil;
+
     //loop mechanic
     [HideInInspector] public Transform leftBound;
     [HideInInspector] public Transform rightBound;
@@ -45,6 +50,13 @@ public class PlayerController : MonoBehaviour
     public bool IsGrounded { get { return isGrounded; } }
     public bool IsCrouching { get { return isCrouching; } }
     public bool IsDashing { get { return isDashing; } }
+    public bool IsShooting { get { return Time.time < shootUntil; } }
+
+    // Llamar cada vez que este jugador dispare. Un nuevo disparo reinicia el tiempo.
+    public void PlayShoot()
+    {
+        shootUntil = Time.time + shootAnimDuration;
+    }
 
     // A bullet hit this player: it walks slower for a while. A new hit starts the time again.
     public void ApplySlow(float seconds, float speedFactor)
@@ -140,6 +152,7 @@ public class PlayerController : MonoBehaviour
         anim.SetBool("IsCrouching", isCrouching);
         anim.SetBool("IsGrounded", isGrounded);
         anim.SetBool("IsDashing", isDashing);
+        anim.SetFloat("Shooting", IsShooting ? 1f : 0f);
     }
 
     void WrapAround()
