@@ -10,6 +10,8 @@ using UnityEngine;
 // UDP game channel, client side. Created when the game starts, once TCP has told us our name.
 // Virtual connection (Lab 6): Hello every half second until Welcome or Refuse arrives, then Ping
 // every second. 5 s without hearing from the host means the connection is lost.
+// Every packet carries the delivery header of our NetConnection (Lab 8), and the events (shots,
+// buttons, trampolines) go through its reliable channel until the host acks them.
 // Everything we send goes through NetSim, so latency and loss can be added on purpose.
 public class UdpGameClient : MonoBehaviour
 {
@@ -34,9 +36,11 @@ public class UdpGameClient : MonoBehaviour
     const float HelloTimeout = 8f;
     const float PingInterval = 1f;
     const float Timeout = 5f;
+    const float TickInterval = 0.05f;   // events and keep-alives, 20 times per second
 
     Socket m_socket;
     NetSim m_sim;
+    readonly NetConnection m_connection = new NetConnection();
     IPEndPoint m_server;
     readonly List<Thread> m_threads = new List<Thread>();
     readonly ConcurrentQueue<byte[]> m_inbox = new ConcurrentQueue<byte[]>();
@@ -46,14 +50,12 @@ public class UdpGameClient : MonoBehaviour
     float m_nextHello;
     float m_nextPing;
     float m_lastHeard;
+    float m_nextTick;
+    bool m_sentThisTick;
     bool m_loggedFailure;
 
-    readonly List<(uint seq, int key, float until)> m_presses = new List<(uint, int, float)>();
     uint m_pressSeq;
     uint m_shotSeq;
-    float m_nextPress;
-    uint m_lastButtonState;
-    bool m_hasButtonState;
 
     public void StartNetwork()
     {
@@ -108,11 +110,20 @@ public class UdpGameClient : MonoBehaviour
         byte[] data;
         while (m_inbox.TryDequeue(out data)) OnPacketReceived(data);
 
-        if (m_sim != null && m_socket != null) m_sim.Update();
-
         float now = Time.realtimeSinceStartup;
         if (m_state == State.Connecting) KeepJoining(now);
-        else if (m_state == State.Connected) { KeepAlive(now); ResendPresses(now); }
+        else if (m_state == State.Connected) KeepAlive(now);
+
+        if (m_socket != null)
+        {
+            m_connection.Update();
+            if (m_state == State.Connected && Time.time >= m_nextTick)
+            {
+                m_nextTick = Time.time + TickInterval;
+                Tick();
+            }
+            m_sim.Update();
+        }
 
         if (m_state == State.Failed && !m_loggedFailure)
         {
@@ -138,15 +149,34 @@ public class UdpGameClient : MonoBehaviour
             m_nextPing = now + PingInterval;
             SendPacket(Serializer.WritePing(now, PingMs));
         }
-        NetDebugOverlay.SetLine("You", "player " + Welcome.playerId + ", id " + Welcome.objectId + ", ping " + PingMs + " ms");
+        NetDebugOverlay.SetLine("You", "player " + Welcome.playerId + ", id " + Welcome.objectId + ", ping " + PingMs +
+                                " ms, lost " + Mathf.RoundToInt(m_connection.Delivery.Loss * 100f) +
+                                " %, events waiting " + m_connection.Events.Unacked);
     }
 
-    void OnPacketReceived(byte[] data)
+    // Every tick: the events not acked yet, and at least one packet, so our acks reach the host.
+    void Tick()
     {
-        if (data.Length == 0) return;
-        NetDebugOverlay.CountReceived(data.Length);
-        m_lastHeard = Time.realtimeSinceStartup;
+        byte[] events = m_connection.Events.WritePacket();
+        if (events != null) m_connection.Events.OnSent(SendPacket(events));
+        if (!m_sentThisTick) SendPacket(Serializer.WriteKeepAlive());
+        m_sentThisTick = false;
+    }
 
+    void OnPacketReceived(byte[] received)
+    {
+        if (received.Length == 0) return;
+        NetDebugOverlay.CountReceived(received.Length);
+
+        byte[] data;
+        if (!m_connection.TryUnwrap(received, out data)) return;   // old or broken
+        m_lastHeard = Time.realtimeSinceStartup;
+        HandleMessage(data);
+    }
+
+    // Our packet without the header. The events of the reliable channel come here too, one by one.
+    void HandleMessage(byte[] data)
+    {
         switch ((MsgType)data[0])
         {
             case MsgType.Welcome:
@@ -188,12 +218,7 @@ public class UdpGameClient : MonoBehaviour
             case MsgType.ButtonState:
                 uint buttonSeq;
                 int mask;
-                if (!Serializer.TryReadButtonState(data, out buttonSeq, out mask)) return;
-                // an old packet can arrive after a newer one
-                if (m_hasButtonState && (int)(buttonSeq - m_lastButtonState) <= 0) return;
-                m_hasButtonState = true;
-                m_lastButtonState = buttonSeq;
-                PButton.ApplyMask(mask);
+                if (Serializer.TryReadButtonState(data, out buttonSeq, out mask)) PButton.ApplyMask(mask);
                 break;
 
             case MsgType.Trampoline:
@@ -202,6 +227,15 @@ public class UdpGameClient : MonoBehaviour
                     if (Serializer.TryReadTrampoline(data, out trampolineIndex)) Trampoline.PlayFromNetwork(trampolineIndex);
                     break;
                 }
+
+            case MsgType.Events:
+                try
+                {
+                    BinaryReader reader = new BinaryReader(new MemoryStream(data, 1, data.Length - 1));
+                    m_connection.Events.ReadPacket(reader, HandleMessage);
+                }
+                catch (EndOfStreamException) { }   // broken packet
+                break;
         }
     }
 
@@ -235,40 +269,23 @@ public class UdpGameClient : MonoBehaviour
         }
     }
 
-    // the press is repeated for a while because udp can lose it, the host ignores the repeats
+    // Events: they go in the reliable channel, which sends them every tick until the host acks them.
     public void SendButtonPress(int key)
     {
         if (m_state != State.Connected) return;
-        float now = Time.realtimeSinceStartup;
-        uint seq = ++m_pressSeq;
-        m_presses.Add((seq, key, now + 0.5f));
-        m_nextPress = now + 0.1f;
-        SendPacket(Serializer.WriteButtonPress(seq, key));
+        m_connection.Events.Send(Serializer.WriteButtonPress(++m_pressSeq, key));
     }
 
-    // an event: sent three times so one lost packet does not lose the shot, the host ignores the repeats
     public void SendShoot(bool facingRight)
     {
         if (m_state != State.Connected) return;
-        byte[] packet = Serializer.WriteShoot(++m_shotSeq, facingRight);
-        for (int i = 0; i < 3; i++) SendPacket(packet);
+        m_connection.Events.Send(Serializer.WriteShoot(++m_shotSeq, facingRight));
     }
 
     public void SendTrampoline(int index)
     {
         if (m_state != State.Connected) return;
-        SendPacket(Serializer.WriteTrampoline(index));
-    }
-
-    void ResendPresses(float now)
-    {
-        if (m_presses.Count == 0 || now < m_nextPress) return;
-        m_nextPress = now + 0.1f;
-        for (int i = m_presses.Count - 1; i >= 0; i--)
-        {
-            if (now > m_presses[i].until) m_presses.RemoveAt(i);
-            else SendPacket(Serializer.WriteButtonPress(m_presses[i].seq, m_presses[i].key));
-        }
+        m_connection.Events.Send(Serializer.WriteTrampoline(index));
     }
 
     void Fail(string message)
@@ -277,11 +294,16 @@ public class UdpGameClient : MonoBehaviour
         m_state = State.Failed;
     }
 
-    void SendPacket(byte[] packet)
+    // Header of our connection + our packet. Returns the packet number.
+    int SendPacket(byte[] packet)
     {
-        if (m_sim == null || m_socket == null) return;
-        NetDebugOverlay.CountSent(packet.Length);
-        m_sim.Send(packet, m_server);
+        if (m_sim == null || m_socket == null) return -1;
+        int sequence;
+        byte[] data = m_connection.Wrap(packet, out sequence);
+        m_sentThisTick = true;
+        NetDebugOverlay.CountSent(data.Length);
+        m_sim.Send(data, m_server);
+        return sequence;
     }
 
     void StartThread(ThreadStart work)

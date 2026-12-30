@@ -1,14 +1,17 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using UnityEngine;
 
-// UDP game channel, host side. Lobby, chat, START and buttons go through TCP (LobbyServer).
+// UDP game channel, host side. Lobby, chat and START go through TCP (LobbyServer).
 // On top of UDP we keep a virtual connection with every client (Lab 6): Hello / Welcome to join,
 // Ping / Pong every second, and 5 s of silence means that client is gone.
+// Every packet carries the delivery header of that client's NetConnection (Lab 8), and the events
+// (buttons, trampolines, a player that left) go through its reliable channel.
 // Everything we send goes through NetSim, so latency and loss can be added on purpose.
 public class UdpGameServer : MonoBehaviour
 {
@@ -21,8 +24,12 @@ public class UdpGameServer : MonoBehaviour
     public State Status { get { return m_state; } }
     public NetSim Sim { get { return m_sim; } }
 
+    // Whether a packet sent with SendReplication arrived: client's player id, packet number, arrived.
+    public event Action<int, int, bool> ReplicationDelivery;
+
     const int MaxPacketSize = 4 * 1024;
     const float CheckInterval = 0.5f;
+    const float TickInterval = 0.05f;   // events and keep-alives, 20 times per second
     const float Timeout = 5f;
     const int SioUdpConnReset = -1744830452;
 
@@ -41,6 +48,8 @@ public class UdpGameServer : MonoBehaviour
         public int pingMs;
         public uint lastPress;
         public uint lastShot;
+        public NetConnection connection;
+        public bool sentThisTick;
     }
 
     Socket m_socket;
@@ -51,6 +60,7 @@ public class UdpGameServer : MonoBehaviour
     volatile bool m_running;
     volatile State m_state = State.Idle;
     float m_nextCheck;
+    float m_nextTick;
 
     public void StartNetwork()
     {
@@ -83,12 +93,30 @@ public class UdpGameServer : MonoBehaviour
         while (m_inbox.TryDequeue(out p)) HandleMessage(p.data, p.from);
 
         if (m_state != State.Running) return;
+        foreach (ClientProxy c in m_clients) c.connection.Update();
+        if (Time.time >= m_nextTick)
+        {
+            m_nextTick = Time.time + TickInterval;
+            Tick();
+        }
         m_sim.Update();
         ShowClients();
 
         if (Time.realtimeSinceStartup < m_nextCheck) return;
         m_nextCheck = Time.realtimeSinceStartup + CheckInterval;
         CheckClients();
+    }
+
+    // Every tick each client gets its events not acked yet, and at least one packet, so our acks travel.
+    void Tick()
+    {
+        foreach (ClientProxy c in m_clients)
+        {
+            byte[] events = c.connection.Events.WritePacket();
+            if (events != null) c.connection.Events.OnSent(SendPacket(events, c));
+            if (!c.sentThisTick) SendPacket(Serializer.WriteKeepAlive(), c);
+            c.sentThisTick = false;
+        }
     }
 
     // TCP decides who is in the room, and UDP silence decides who is still there.
@@ -110,7 +138,7 @@ public class UdpGameServer : MonoBehaviour
     {
         Debug.Log("[UDP SERVER] " + c.name + " timed out");
         Forget(c);
-        SendToOthers(Serializer.WritePlayerLeft(c.objectId), null);
+        SendEvent(Serializer.WritePlayerLeft(c.objectId), null);
 
         GameSpawner spawner = FindAnyObjectByType<GameSpawner>();
         if (spawner != null) spawner.RemovePlayer(c.objectId);
@@ -128,8 +156,12 @@ public class UdpGameServer : MonoBehaviour
     {
         float now = Time.realtimeSinceStartup;
         foreach (ClientProxy c in m_clients)
+        {
+            DeliveryNotificationManager d = c.connection.Delivery;
             NetDebugOverlay.SetLine(c.name, "player " + c.playerId + ", id " + c.objectId + ", ping " + c.pingMs +
-                                    " ms, silent " + (now - c.lastSeen).ToString("0.0") + " s");
+                                    " ms, silent " + (now - c.lastSeen).ToString("0.0") + " s, lost " +
+                                    Mathf.RoundToInt(d.Loss * 100f) + " %, events waiting " + c.connection.Events.Unacked);
+        }
     }
 
     void ServerThread()
@@ -187,13 +219,21 @@ public class UdpGameServer : MonoBehaviour
             || error == SocketError.MessageSize;
     }
 
-    void HandleMessage(byte[] data, IPEndPoint from)
+    void HandleMessage(byte[] received, IPEndPoint from)
     {
-        if (data.Length == 0) return;
-        NetDebugOverlay.CountReceived(data.Length);
+        if (received.Length == 0) return;
+        NetDebugOverlay.CountReceived(received.Length);
 
+        // A known client: its connection reads the header (and drops old packets). Anyone else can
+        // only be saying Hello, so the header is skipped.
+        byte[] data;
         ClientProxy client = FindClient(from);
-        if (client != null) client.lastSeen = Time.realtimeSinceStartup;
+        if (client != null)
+        {
+            if (!client.connection.TryUnwrap(received, out data)) return;
+            client.lastSeen = Time.realtimeSinceStartup;
+        }
+        else if (!NetConnection.TrySkipHeader(received, out data)) return;
 
         switch ((MsgType)data[0])
         {
@@ -206,7 +246,10 @@ public class UdpGameServer : MonoBehaviour
                     PlayerStateDTO state;
                     if (client == null || !Serializer.TryRead(data, out state)) return;
                     state.objectId = client.objectId;   // trust the address, not what the packet says
-                    ServerSession.StoreIfNewer(RemoteStates, state);   // the replication packet takes it to the others
+                    if (!ServerSession.StoreIfNewer(RemoteStates, state)) return;   // the replication packet takes it to the others
+
+                    GameObject player = ServerSession.Linking.Find(client.objectId);
+                    if (player != null) player.GetComponent<PlayerNetSync>().OnStateReceived(state);
                     break;
                 }
 
@@ -216,15 +259,34 @@ public class UdpGameServer : MonoBehaviour
                     int pingMs;
                     if (client == null || !Serializer.TryReadPing(data, out time, out pingMs)) return;
                     client.pingMs = pingMs;
-                    SendPacket(Serializer.WritePong(time), from);
+                    SendPacket(Serializer.WritePong(time), client);
                     break;
                 }
 
+            case MsgType.Events:
+                if (client == null) return;
+                try
+                {
+                    BinaryReader reader = new BinaryReader(new MemoryStream(data, 1, data.Length - 1));
+                    client.connection.Events.ReadPacket(reader, message => HandleEvent(message, client));
+                }
+                catch (EndOfStreamException) { }   // broken packet
+                break;
+        }
+    }
+
+    // What a client's reliable channel brings: each event once, in order.
+    void HandleEvent(byte[] data, ClientProxy client)
+    {
+        if (data.Length == 0) return;
+
+        switch ((MsgType)data[0])
+        {
             case MsgType.ButtonPress:
                 {
                     uint pressSeq;
                     int key;
-                    if (client == null || !Serializer.TryReadButtonPress(data, out pressSeq, out key)) return;
+                    if (!Serializer.TryReadButtonPress(data, out pressSeq, out key)) return;
                     // a repeat of a press we already did
                     if ((int)(pressSeq - client.lastPress) <= 0) return;
                     client.lastPress = pressSeq;
@@ -237,8 +299,8 @@ public class UdpGameServer : MonoBehaviour
                 {
                     uint shotSeq;
                     bool facingRight;
-                    if (client == null || !Serializer.TryReadShoot(data, out shotSeq, out facingRight)) return;
-                    // the shot comes three times, the repeats are ignored
+                    if (!Serializer.TryReadShoot(data, out shotSeq, out facingRight)) return;
+                    // a repeat of a shot we already did
                     if ((int)(shotSeq - client.lastShot) <= 0) return;
                     client.lastShot = shotSeq;
                     if (BulletSpawner.Instance != null) BulletSpawner.Instance.TryShoot(client.objectId, facingRight);
@@ -248,9 +310,9 @@ public class UdpGameServer : MonoBehaviour
             case MsgType.Trampoline:
                 {
                     int index;
-                    if (client == null || !Serializer.TryReadTrampoline(data, out index)) return;
+                    if (!Serializer.TryReadTrampoline(data, out index)) return;
                     Trampoline.PlayFromNetwork(index);
-                    SendToOthers(data, client);
+                    SendEvent(data, client);
                     break;
                 }
         }
@@ -266,8 +328,8 @@ public class UdpGameServer : MonoBehaviour
 
         if (version != ServerSession.GameVersion)
         {
-            SendPacket(Serializer.WriteRefuse("Different game version (host " + ServerSession.GameVersion +
-                                              ", you " + version + ")"), from);
+            SendConnectionless(Serializer.WriteRefuse("Different game version (host " + ServerSession.GameVersion +
+                                                      ", you " + version + ")"), from);
             return;
         }
 
@@ -277,7 +339,7 @@ public class UdpGameServer : MonoBehaviour
         int playerId = lobby.Players.IndexOf(name);
         if (playerId <= 0)   // -1: not in the room. 0: that is the host.
         {
-            SendPacket(Serializer.WriteRefuse("You are not in this game"), from);
+            SendConnectionless(Serializer.WriteRefuse("You are not in this game"), from);
             return;
         }
 
@@ -293,12 +355,14 @@ public class UdpGameServer : MonoBehaviour
             m_clients.Add(client);
             Debug.Log("[UDP SERVER] " + name + " joined as player " + playerId + ", network ID " + objectId);
         }
+        // A new address (or the same name joining again) starts a new connection: its numbers start at 0.
+        if (client.connection == null || !from.Equals(client.endpoint)) client.connection = NewConnection(objectId);
         client.endpoint = from;
         client.playerId = playerId;
         client.objectId = objectId;
         client.lastSeen = Time.realtimeSinceStartup;
 
-        SendPacket(Serializer.Write(BuildWelcome(spawner, client)), from);
+        SendPacket(Serializer.Write(BuildWelcome(spawner, client)), client);
     }
 
     static WelcomeDTO BuildWelcome(GameSpawner spawner, ClientProxy client)
@@ -320,17 +384,27 @@ public class UdpGameServer : MonoBehaviour
         };
     }
 
+    NetConnection NewConnection(int objectId)
+    {
+        NetConnection connection = new NetConnection();
+        connection.onDelivery = (sequence, arrived) =>
+        {
+            if (ReplicationDelivery != null) ReplicationDelivery(objectId, sequence, arrived);
+        };
+        return connection;
+    }
+
     public void SendButtonState(int mask)
     {
         if (m_state != State.Running) return;
-        SendToOthers(Serializer.WriteButtonState(++m_buttonSeq, mask), null);
+        SendEvent(Serializer.WriteButtonState(++m_buttonSeq, mask), null);
     }
 
-    // the host bounced on a trampoline, the clients that did it send theirs to HandleMessage
+    // the host bounced on a trampoline, the clients that did it send theirs to HandleEvent
     public void SendTrampoline(int index)
     {
         if (m_state != State.Running) return;
-        SendToOthers(Serializer.WriteTrampoline(index), null);
+        SendEvent(Serializer.WriteTrampoline(index), null);
     }
 
     public void SendGameState(GameStateDTO game)
@@ -339,25 +413,57 @@ public class UdpGameServer : MonoBehaviour
         SendToOthers(Serializer.Write(game), null);
     }
 
-    // replication packets go to every client, the clients never send them
-    public void SendReplication(byte[] packet)
+    // The players' network ids of the clients connected now, one replication manager each.
+    public List<int> ClientIds()
     {
-        if (m_state != State.Running) return;
-        SendToOthers(packet, null);
+        List<int> ids = new List<int>();
+        foreach (ClientProxy c in m_clients) ids.Add(c.objectId);
+        return ids;
+    }
+
+    // One client's replication packet. Returns its number, to learn later if it arrived, or -1.
+    public int SendReplication(int clientId, byte[] packet)
+    {
+        if (m_state != State.Running) return -1;
+        foreach (ClientProxy c in m_clients)
+            if (c.objectId == clientId) return SendPacket(packet, c);
+        return -1;
     }
 
     // Every client except 'skip' (the one who sent it). null = all of them.
     void SendToOthers(byte[] packet, ClientProxy skip)
     {
         foreach (ClientProxy c in m_clients)
-            if (c.endpoint != null && c != skip) SendPacket(packet, c.endpoint);
+            if (c != skip) SendPacket(packet, c);
     }
 
-    void SendPacket(byte[] packet, IPEndPoint to)
+    // An event: it goes in the reliable channel of every client except 'skip'.
+    void SendEvent(byte[] message, ClientProxy skip)
+    {
+        foreach (ClientProxy c in m_clients)
+            if (c != skip) c.connection.Events.Send(message);
+    }
+
+    // Header of this client's connection + our packet. Returns the packet number.
+    int SendPacket(byte[] packet, ClientProxy to)
+    {
+        if (m_sim == null || m_socket == null || to.endpoint == null) return -1;
+        int sequence;
+        byte[] data = to.connection.Wrap(packet, out sequence);
+        to.sentThisTick = true;
+        NetDebugOverlay.CountSent(data.Length);
+        m_sim.Send(data, to.endpoint);
+        return sequence;
+    }
+
+    // To an address with no connection (a refused Hello): a connection of its own, used once.
+    void SendConnectionless(byte[] packet, IPEndPoint to)
     {
         if (m_sim == null || m_socket == null) return;
-        NetDebugOverlay.CountSent(packet.Length);
-        m_sim.Send(packet, to);
+        int sequence;
+        byte[] data = new NetConnection().Wrap(packet, out sequence);
+        NetDebugOverlay.CountSent(data.Length);
+        m_sim.Send(data, to);
     }
 
     ClientProxy FindClient(IPEndPoint ep)

@@ -15,6 +15,7 @@ public static class Serializer
     {
         BinaryWriter w = Start(MsgType.PlayerState);
         w.Write(dto.sequence);
+        w.Write(dto.time);
         w.Write(dto.objectId);
         w.Write(dto.x);
         w.Write(dto.y);
@@ -51,6 +52,7 @@ public static class Serializer
         {
             BinaryReader r = Reader(packet);
             dto.sequence = r.ReadUInt32();
+            dto.time = r.ReadSingle();
             dto.objectId = r.ReadInt32();
             dto.x = r.ReadSingle();
             dto.y = r.ReadSingle();
@@ -201,6 +203,11 @@ public static class Serializer
         time = 0f;
         try { time = Reader(packet).ReadSingle(); return true; }
         catch (Exception) { return false; }
+    }
+
+    public static byte[] WriteKeepAlive()
+    {
+        return Finish(Start(MsgType.KeepAlive));
     }
 
     public static byte[] WritePlayerLeft(int objectId)

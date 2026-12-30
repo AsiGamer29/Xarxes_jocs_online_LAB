@@ -1,7 +1,8 @@
 using System;
 
-// The first byte of every UDP packet says what follows.
-// Lobby, chat and buttons go through TCP as text; the game itself goes through UDP in binary.
+// The first byte of every UDP packet of ours says what follows. Before it, every packet carries
+// the delivery header (sequence and acks, NetConnection), so each side learns what arrived.
+// Lobby and chat go through TCP as text; the game itself goes through UDP in binary.
 public enum MsgType : byte
 {
     Hello = 1,        // client -> host: my name and game version. Repeated until Welcome arrives
@@ -13,10 +14,12 @@ public enum MsgType : byte
     Pong = 7,         // host -> client: the Ping's time sent back, to measure the round trip
     PlayerLeft = 8,   // host -> clients: this network ID timed out, take it off the screen
     Replication = 9,  // host -> clients: the world (players, coins, bullets) created, updated or destroyed
-    ButtonPress = 10, // client -> host: i stepped on this button, repeated for a while
-    ButtonState = 11, // host -> clients: which buttons are pressed, again and again
-    Shoot = 12,       // client -> host: i want to shoot, facing this way. Sent three times
-    Trampoline = 14,  // client -> host -> the others: somebody bounced on this trampoline, play its animation
+    ButtonPress = 10, // client -> host, event: i stepped on this button
+    ButtonState = 11, // host -> clients, event: which buttons are pressed
+    Shoot = 12,       // client -> host, event: i want to shoot, facing this way
+    Trampoline = 14,  // client -> host -> the others, event: somebody bounced on this trampoline
+    Events = 15,      // the reliable channel: the events above, each one until it is acked (Lab 8)
+    KeepAlive = 16,   // nothing to say this tick, but the acks must still travel
 }
 
 // What a player is doing right now, sent by its own PC to the host. We send the state (not the
@@ -25,6 +28,7 @@ public enum MsgType : byte
 public struct PlayerStateDTO
 {
     public uint sequence;      // grows with every packet: one that arrives late is dropped
+    public float time;         // the sender's clock when it was sent, for the interpolation on the host
     public int objectId;       // network ID of the player; the host overwrites it with the sender's
     public float x;
     public float y;

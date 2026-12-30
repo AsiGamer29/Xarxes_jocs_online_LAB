@@ -10,23 +10,27 @@ using UnityEngine;
 // so those fields only go host -> clients.
 // A client never applies the host's copy of its own position: it would pull the player back one
 // round trip. From its own copy it only takes what the host decided: the slow and the coins.
+// The other players are interpolated (Lab 9): their states go in a SnapshotBuffer with the time
+// they were sent, and are drawn at a render time a little in the past, between two real states.
+// On a client that time is the host's (WorldReplicationClient); on the host each remote player
+// has its own render clock, on its client's time.
 public class PlayerNetSync : ReplicatedObject
 {
     public const byte ReplicationType = 255;   // not in the clients' prefab list: GameSpawner creates players
 
     const float SendRate = 20f;   // PlayerState packets per second
-    const float Smooth = 15f;     // how fast a remote player catches up with the last position
-    const float BigJump = 5f;     // the level wraps around: a jump this long is not smoothed
     const string ShootTrigger = "Shoot";
 
     string m_name;
     bool m_isLocal;
     float m_nextSend;
     uint m_sequence;
-    bool m_placed;
     bool m_hasShootTrigger;
 
-    // The last state of a remote player: on the host from PlayerState, on a client from the replication packet.
+    // A remote player: the states received, to interpolate. The host also keeps the newest one to
+    // replicate it, and a render clock on the time of the client that moves this player.
+    readonly SnapshotBuffer m_buffer = new SnapshotBuffer();
+    readonly RenderClock m_clock = new RenderClock();
     PlayerStateDTO m_state;
     bool m_hasState;
 
@@ -127,8 +131,16 @@ public class PlayerNetSync : ReplicatedObject
             if (slowLeft > 0f && m_controller != null) m_controller.ApplySlow(slowLeft, slowFactor);
             return;
         }
+        if (WorldReplicationClient.Instance != null) m_buffer.Add(WorldReplicationClient.Instance.PacketTime, state);
+    }
+
+    // Host: a PlayerState of this remote player arrived from its client.
+    public void OnStateReceived(PlayerStateDTO state)
+    {
         m_state = state;
         m_hasState = true;
+        m_buffer.Add(state.time, state);
+        m_clock.Observe(state.time);
     }
 
     void Update()
@@ -146,6 +158,7 @@ public class PlayerNetSync : ReplicatedObject
 
         PlayerStateDTO state = LocalState();
         state.sequence = ++m_sequence;
+        state.time = Time.time;
         state.objectId = id;
         ServerSession.SendMyState(state);
     }
@@ -163,30 +176,34 @@ public class PlayerNetSync : ReplicatedObject
         return state;
     }
 
+    // Draws the remote player as it was at render time, between the two states around it.
     void FollowState()
     {
+        float renderTime;
         if (ServerSession.IsGameServer)
         {
-            PlayerStateDTO received;
-            if (ServerSession.TryGetRemoteState(id, out received)) { m_state = received; m_hasState = true; }
+            m_clock.Advance(Time.deltaTime);
+            if (!m_clock.Started) return;
+            renderTime = m_clock.Now;
         }
-        if (!m_hasState) return;
+        else
+        {
+            WorldReplicationClient replication = WorldReplicationClient.Instance;
+            if (replication == null || !replication.HasTime) return;
+            renderTime = replication.RenderTime;
+        }
 
-        Vector2 target = new Vector2(m_state.x, m_state.y);
-        bool bigJump = m_placed && Vector2.Distance(transform.position, target) > BigJump;
-        Vector2 next = (m_placed && !bigJump)
-            ? Vector2.Lerp(transform.position, target, 1f - Mathf.Exp(-Smooth * Time.deltaTime))
-            : target;   // first state, or it went through the side of the level: jump straight there
-        m_placed = true;
-        transform.position = new Vector3(next.x, next.y, transform.position.z);
+        PlayerStateDTO state;
+        if (!m_buffer.TrySample(renderTime, out state)) return;
+        transform.position = new Vector3(state.x, state.y, transform.position.z);
 
-        if (m_sr != null) m_sr.flipX = !m_state.facingRight;
+        if (m_sr != null) m_sr.flipX = !state.facingRight;
         if (m_anim != null)
         {
-            m_anim.SetFloat("Speed", m_state.moving ? 1f : 0f);
-            m_anim.SetBool("IsGrounded", m_state.grounded);
-            m_anim.SetBool("IsCrouching", m_state.crouching);
-            m_anim.SetBool("IsDashing", m_state.dashing);
+            m_anim.SetFloat("Speed", state.moving ? 1f : 0f);
+            m_anim.SetBool("IsGrounded", state.grounded);
+            m_anim.SetBool("IsCrouching", state.crouching);
+            m_anim.SetBool("IsDashing", state.dashing);
         }
     }
 

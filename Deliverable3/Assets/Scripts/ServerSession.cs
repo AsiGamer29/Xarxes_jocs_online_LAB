@@ -14,7 +14,7 @@ public static class ServerSession
     public const string SceneGame = "SampleScene";
 
     // Sent in Hello. The host refuses a client built from different code.
-    public const int GameVersion = 1;
+    public const int GameVersion = 2;
 
     public static string PlayerName = "Player";
     public static string ServerIp = "127.0.0.1";

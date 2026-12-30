@@ -22,4 +22,10 @@ public class ReplicatedObject : MonoBehaviour
         float y = r.ReadSingle();
         transform.position = new Vector3(x, y, transform.position.z);
     }
+
+    // a client's copy: the host destroyed it at hostTime. Most objects just go now
+    public virtual void OnReplicatedDestroy(float hostTime)
+    {
+        Destroy(gameObject);
+    }
 }

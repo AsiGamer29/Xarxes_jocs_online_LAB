@@ -5,18 +5,31 @@ using UnityEngine;
 // replication manager, client side. it copies what the host says
 // a create for a known id is an update and a destroy for an unknown id is ignored,
 // that is what fixes the lost packets. every object comes with the length of its fields, so one
-// object this client cannot read is skipped and the rest of the packet still works
+// object this client cannot read is skipped and the rest of the packet still works.
+// every packet carries the host's time: the render clock follows it, and the other players and the
+// bullets are drawn at RenderTime, a little in the past, to interpolate between states (Lab 9)
 public class WorldReplicationClient : MonoBehaviour
 {
     public static WorldReplicationClient Instance;
 
     [SerializeField] List<GameObject> prefabs = new List<GameObject>();   // index = type
 
+    readonly RenderClock m_clock = new RenderClock();
     int m_lastSequence = -1;
+
+    // the host's time of the packet being read, for the objects that keep states
+    public float PacketTime { get; private set; }
+    public float RenderTime { get { return m_clock.Now; } }
+    public bool HasTime { get { return m_clock.Started; } }
 
     void Awake()
     {
         Instance = this;
+    }
+
+    void Update()
+    {
+        m_clock.Advance(Time.deltaTime);
     }
 
     void OnDestroy()
@@ -32,6 +45,8 @@ public class WorldReplicationClient : MonoBehaviour
             int sequence = reader.ReadInt32();
             if (sequence <= m_lastSequence) return;   // older than what we already have
             m_lastSequence = sequence;
+            PacketTime = reader.ReadSingle();
+            m_clock.Observe(PacketTime);
 
             int count = reader.ReadInt32();
             for (int i = 0; i < count; i++)
@@ -43,7 +58,9 @@ public class WorldReplicationClient : MonoBehaviour
                 if (action == ReplicationAction.Destroy)
                 {
                     ServerSession.Linking.Unregister(id);
-                    if (go != null) Destroy(go);
+                    ReplicatedObject destroyed = go != null ? go.GetComponent<ReplicatedObject>() : null;
+                    if (destroyed != null) destroyed.OnReplicatedDestroy(PacketTime);
+                    else if (go != null) Destroy(go);
                     continue;
                 }
 

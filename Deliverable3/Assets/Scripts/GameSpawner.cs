@@ -177,6 +177,7 @@ public class GameSpawner : MonoBehaviour
             NetDebugOverlay.AddSlider("Latency (s)", () => sim.latency, v => sim.latency = v, 0f, 0.5f);
             NetDebugOverlay.AddSlider("Jitter (s)", () => sim.jitter, v => sim.jitter = v, 0f, 0.2f);
             NetDebugOverlay.AddSlider("Packet loss (0 to 1)", () => sim.dropChance, v => sim.dropChance = v, 0f, 1f);
+            NetDebugOverlay.AddSlider("Interpolation delay (s)", () => RenderClock.Delay, v => RenderClock.Delay = v, 0f, 0.3f);
         }
         NetDebugOverlay.AddButton("Leave the game", () => { if (TagGame.Instance != null) TagGame.Instance.OnBackToMenuClicked(); });
     }
